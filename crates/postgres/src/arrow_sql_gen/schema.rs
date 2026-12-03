@@ -101,7 +101,7 @@ pub(crate) fn pg_data_type_to_arrow_type(
         "inet" | "cidr" | "macaddr" => Ok(DataType::Utf8),
         "bit" | "bit varying" => Ok(DataType::Binary),
         "tsvector" | "tsquery" => Ok(DataType::LargeUtf8),
-        "xml" | "json" => Ok(DataType::Utf8),
+        "xml" | "json" | "jsonb" => Ok(DataType::Utf8),
         "aclitem" | "pg_node_tree" => Ok(DataType::Utf8),
         "array" => parse_array_type(context, variant),
         "anyarray" => Ok(DataType::List(Arc::new(Field::new(
@@ -116,10 +116,6 @@ pub(crate) fn pg_data_type_to_arrow_type(
         "composite" => parse_composite_type(context, variant),
         "geometry" | "geography" => Ok(DataType::Binary),
 
-        // `jsonb` is currently not supported, but if the user has set the `UnsupportedTypeAction` to `String` we'll return `Utf8`.
-        "jsonb" if context.unsupported_type_action == UnsupportedTypeAction::String => {
-            Ok(DataType::Utf8)
-        }
         // Redshift external tables (`CREATE EXTERNAL TABLE`, Redshift Spectrum) report
         // column types from the backing catalog (e.g. AWS Glue / Hive Metastore), which
         // use Hive type names — including complex types like `array<struct<...>>`,
@@ -603,11 +599,8 @@ mod tests {
             DataType::Utf8
         );
 
-        let jsonb_context = context
-            .clone()
-            .with_unsupported_type_action(UnsupportedTypeAction::String);
         assert_eq!(
-            pg_data_type_to_arrow_type("jsonb", &jsonb_context, None)
+            pg_data_type_to_arrow_type("jsonb", &context, None)
                 .expect("Failed to convert jsonb"),
             DataType::Utf8
         );
