@@ -1037,7 +1037,7 @@ async fn test_postgres_jsonb_type(port: u16) {
         create_table_stmt,
         insert_table_stmt,
         None,
-        UnsupportedTypeAction::String,
+        UnsupportedTypeAction::Error,
         Some("SELECT data FROM jsonb_values ORDER BY id"),
     )
     .await;
