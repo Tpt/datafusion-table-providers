@@ -600,8 +600,7 @@ mod tests {
         );
 
         assert_eq!(
-            pg_data_type_to_arrow_type("jsonb", &context, None)
-                .expect("Failed to convert jsonb"),
+            pg_data_type_to_arrow_type("jsonb", &context, None).expect("Failed to convert jsonb"),
             DataType::Utf8
         );
 
