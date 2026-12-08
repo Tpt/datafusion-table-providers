@@ -1,12 +1,15 @@
 use crate::conn::{PostgresConnection, PostgresPooledConnection};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::TableReference;
+use std::future::Future;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
-use bb8::ErrorSink;
+use bb8::{CustomizeConnection, ErrorSink};
 use bb8_postgres::tokio_postgres::{config::Host, types::ToSql, Config};
 use datafusion_table_providers_common::{
     util::{self, ns_lookup::verify_ns_lookup_and_tcp_connect},
@@ -17,6 +20,7 @@ use postgres_native_tls::MakeTlsConnector;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use snafu::{prelude::*, ResultExt};
 use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres;
 
 use datafusion_table_providers_common::sql::db_connection_pool::{
@@ -24,6 +28,10 @@ use datafusion_table_providers_common::sql::db_connection_pool::{
     runtime::run_async_with_tokio,
     DbConnectionPool, JoinPushDown, PasswordProvider, StaticPasswordProvider,
 };
+
+/// How long the pools derived by [`PostgresConnectionPool::with_session_settings`] keep their
+/// idle connections.
+const DERIVED_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -131,18 +139,33 @@ impl From<tokio_postgres::Error> for ConnectionManagerError {
 ///
 /// When no provider is set (passwordless auth), the manager connects using the
 /// stored [`Config`] as-is.
+///
+/// Each connection holds a permit of `connection_limit`, shared by the pools derived with
+/// [`PostgresConnectionPool::with_session_settings`], so that they do not open more connections
+/// than the pool they derive from.
+#[derive(Clone)]
 pub struct ConnectionManager {
     config: Config,
     tls: TlsConnector,
     password_provider: Option<Arc<dyn PasswordProvider>>,
+    connection_limit: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for ConnectionManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionManager")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ConnectionManager {
-    fn new(config: Config, tls: TlsConnector) -> Self {
+    fn new(config: Config, tls: TlsConnector, connection_limit: usize) -> Self {
         Self {
             config,
             tls,
             password_provider: None,
+            connection_limit: Arc::new(Semaphore::new(connection_limit)),
         }
     }
 
@@ -189,6 +212,52 @@ async fn configure_session(
     Ok(())
 }
 
+/// Runs `SELECT set_config(name, value, false)` for each setting on the new connections.
+#[derive(Debug)]
+struct SessionSettingsCustomizer {
+    query: String,
+    parameters: Vec<String>,
+}
+
+impl SessionSettingsCustomizer {
+    fn new(settings: impl IntoIterator<Item = (String, String)>) -> Self {
+        let parameters = settings
+            .into_iter()
+            .flat_map(|(name, value)| [name, value])
+            .collect::<Vec<_>>();
+        // Bound parameters rather than `SET`, which would need the values to be quoted by hand
+        let calls = (1..parameters.len())
+            .step_by(2)
+            .map(|i| format!("set_config(${i}, ${}, false)", i + 1))
+            .collect::<Vec<_>>();
+        Self {
+            query: format!("SELECT {}", calls.join(", ")),
+            parameters,
+        }
+    }
+}
+
+impl CustomizeConnection<PooledClient, ConnectionManagerError> for SessionSettingsCustomizer {
+    fn on_acquire<'a>(
+        &'a self,
+        conn: &'a mut PooledClient,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), ConnectionManagerError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if self.parameters.is_empty() {
+                return Ok(());
+            }
+            let parameters = self
+                .parameters
+                .iter()
+                .map(|parameter| parameter as &(dyn ToSql + Sync))
+                .collect::<Vec<_>>();
+            conn.execute(&self.query, &parameters).await?;
+            Ok(())
+        })
+    }
+}
+
 /// A managed PostgreSQL client and the settings needed to cancel its queries.
 #[derive(Debug)]
 pub struct PooledClient {
@@ -196,6 +265,8 @@ pub struct PooledClient {
     tls: TlsConnector,
     runtime: Handle,
     retired: AtomicBool,
+    /// Released when the connection is closed
+    _permit: OwnedSemaphorePermit,
 }
 
 impl PooledClient {
@@ -238,6 +309,10 @@ impl bb8::ManageConnection for ConnectionManager {
     type Error = ConnectionManagerError;
 
     async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
+        let permit = Arc::clone(&self.connection_limit)
+            .acquire_owned()
+            .await
+            .expect("the connection limit semaphore is never closed");
         let tls = MakeTlsConnector::new(self.tls.clone());
         let (client, connection) = if let Some(provider) = &self.password_provider {
             let password = provider
@@ -263,6 +338,7 @@ impl bb8::ManageConnection for ConnectionManager {
             tls: self.tls.clone(),
             runtime: Handle::current(),
             retired: AtomicBool::new(false),
+            _permit: permit,
         })
     }
 
@@ -282,6 +358,8 @@ impl bb8::ManageConnection for ConnectionManager {
 #[derive(Debug)]
 pub struct PostgresConnectionPool {
     pool: Arc<bb8::Pool<ConnectionManager>>,
+    manager: ConnectionManager,
+    pool_size: u32,
     join_push_down: JoinPushDown,
     unsupported_type_action: UnsupportedTypeAction,
     io_handle: Option<Handle>,
@@ -441,12 +519,6 @@ impl PostgresConnectionPool {
 
         let join_push_down = get_join_context(&config);
 
-        let mut manager = ConnectionManager::new(config, tls_connector);
-        if let Some(provider) = password_provider {
-            manager = manager.with_password_provider(provider);
-        }
-        let error_sink = PostgresErrorSink::new();
-
         let mut connection_pool_size = 10; // The BB8 default is 10
         if let Some(pg_pool_size) = params
             .get("connection_pool_size")
@@ -457,10 +529,16 @@ impl PostgresConnectionPool {
             })?;
         }
 
+        let mut manager =
+            ConnectionManager::new(config, tls_connector, connection_pool_size as usize);
+        if let Some(provider) = password_provider {
+            manager = manager.with_password_provider(provider);
+        }
+
         let pool = bb8::Pool::builder()
             .max_size(connection_pool_size)
-            .error_sink(Box::new(error_sink))
-            .build(manager)
+            .error_sink(Box::new(PostgresErrorSink::new()))
+            .build(manager.clone())
             .await
             .map_err(map_pool_build_error)?;
 
@@ -474,6 +552,8 @@ impl PostgresConnectionPool {
 
         Ok(PostgresConnectionPool {
             pool: Arc::new(pool),
+            manager,
+            pool_size: connection_pool_size,
             join_push_down,
             unsupported_type_action: UnsupportedTypeAction::default(),
             io_handle: None,
@@ -486,6 +566,45 @@ impl PostgresConnectionPool {
     pub fn with_unsupported_type_action(mut self, action: UnsupportedTypeAction) -> Self {
         self.unsupported_type_action = action;
         self
+    }
+
+    /// A pool to the same database whose connections run `SELECT set_config(name, value, false)`
+    /// for each of the `settings` when they are opened.
+    ///
+    /// No connection is opened before it is needed. The connections of this pool and of the
+    /// other pools derived from the same pool count towards its `connection_pool_size`, and the
+    /// idle ones are closed after 30 s so that they do not starve the
+    /// other pools. The table schemas are shared with this pool.
+    #[must_use]
+    pub fn with_session_settings(
+        &self,
+        settings: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        static DERIVED_POOL_COUNT: AtomicU64 = AtomicU64::new(0);
+        let pool = bb8::Pool::builder()
+            .max_size(self.pool_size)
+            .idle_timeout(Some(DERIVED_POOL_IDLE_TIMEOUT))
+            .reaper_rate(DERIVED_POOL_IDLE_TIMEOUT / 2)
+            .error_sink(Box::new(PostgresErrorSink::new()))
+            .connection_customizer(Box::new(SessionSettingsCustomizer::new(settings)))
+            .build_unchecked(self.manager.clone());
+        // The joins of tables of pools with different settings must not be pushed down together
+        let join_push_down = match &self.join_push_down {
+            JoinPushDown::AllowedFor(context) => JoinPushDown::AllowedFor(format!(
+                "{context}session_settings={},",
+                DERIVED_POOL_COUNT.fetch_add(1, Ordering::Relaxed)
+            )),
+            JoinPushDown::Disallow => JoinPushDown::Disallow,
+        };
+        PostgresConnectionPool {
+            pool: Arc::new(pool),
+            manager: self.manager.clone(),
+            pool_size: self.pool_size,
+            join_push_down,
+            unsupported_type_action: self.unsupported_type_action,
+            io_handle: self.io_handle.clone(),
+            schemas: Arc::clone(&self.schemas),
+        }
     }
 
     /// Route all Postgres connection background tasks to a dedicated IO runtime.
